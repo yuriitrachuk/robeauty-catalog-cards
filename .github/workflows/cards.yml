@@ -29,6 +29,11 @@ jobs:
           cache: pip
       - run: pip install -r requirements.txt
       - run: python -m playwright install --with-deps chromium
+      - name: Модель для вирізання фону
+        uses: actions/cache@v4
+        with:
+          path: ~/.rembg
+          key: rembg-isnet-general-use
       - name: Фото товарів з минулих запусків
         uses: actions/cache@v4
         with:

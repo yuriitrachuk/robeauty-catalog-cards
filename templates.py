@@ -125,7 +125,7 @@ def insta(d):
     return f"""
 <div class="abs" style="inset:0;{_bg(d)}"></div>
 {_letters(a, ((-152, -141), (664.2, 69), (-292, 591.96), (329, 748)))}
-<div class="abs" style="left:488px;top:190px;width:404px;height:880px">{_img(d)}</div>
+<div class="abs" style="left:566px;top:170px;width:450px;height:850px">{_img(d)}</div>
 <img class="abs" src="{a['logo']}" style="left:64px;top:68px;width:230px;height:36.8px">
 {pill}
 <div class="abs" style="left:0;top:778px;display:flex;flex-direction:column;gap:22px">

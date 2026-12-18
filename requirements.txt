@@ -3,3 +3,4 @@ numpy>=1.26
 requests>=2.31
 pyyaml>=6
 playwright>=1.48
+rembg[cpu]>=2.0.60

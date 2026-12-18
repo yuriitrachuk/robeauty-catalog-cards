@@ -147,18 +147,45 @@ def fetch(url, cache):
     return p
 
 
-def cutout(im, thr=244):
-    """Прибирає білий фон пакшота: прозорим стає лише білий, з'єднаний з краєм фото
-    (білі частини самого флакона всередині контуру лишаються). Як вирізаний PNG у Figma."""
-    a = np.asarray(im)
-    near = Image.fromarray(np.where(a.min(axis=2) >= thr, 255, 0).astype(np.uint8)).copy()
+_rembg = None
+_lock = threading.Lock()
+
+
+def _rembg_mask(im):
+    """Маска товару нейромережею rembg (isnet-general-use). Якщо rembg не встановлено — None."""
+    global _rembg
+    try:
+        from rembg import new_session, remove
+    except ImportError:
+        return None
+    if _rembg is None:
+        _rembg = new_session("isnet-general-use")
+    with _lock:
+        return np.asarray(remove(im, session=_rembg, only_mask=True)) > 24
+
+
+def _flood_bg(mask_bg):
+    """Пікселі mask_bg, з'єднані з краєм кадру."""
+    near = Image.fromarray(np.where(mask_bg, 255, 0).astype(np.uint8)).copy()
     w, h = near.size
     seeds = [(x, y) for x in range(0, w, 8) for y in (0, h - 1)] + [(x, y) for y in range(0, h, 8) for x in (0, w - 1)]
     for sx, sy in seeds:
         if near.getpixel((sx, sy)) == 255:
             ImageDraw.floodfill(near, (sx, sy), 128)
-    bg = np.asarray(near) == 128
-    alpha = Image.fromarray(np.where(bg, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(1.2))
+    return np.asarray(near) == 128
+
+
+def cutout(im, thr=244):
+    """Прибирає білий фон пакшота. Товар = те, що бачить rembg, плюс усе, що не є білим фоном
+    біля краю кадру; дірки всередині контуру заповнюються. Так білі флакони на білому
+    не «з'їдаються», а скляні кришки не стають прозорими."""
+    a = np.asarray(im)
+    prod = ~_flood_bg(a.min(axis=2) >= thr)
+    m = _rembg_mask(im)
+    if m is not None:
+        prod |= m
+    prod = ~_flood_bg(~prod)  # заповнюємо дірки
+    alpha = Image.fromarray(np.where(prod, 255, 0).astype(np.uint8)).filter(ImageFilter.GaussianBlur(1.2))
     out = im.convert("RGBA")
     out.putalpha(alpha)
     return out
@@ -171,18 +198,32 @@ def top_left_dark(path):
     return float(np.asarray(im.crop((0, 0, int(w * .35), int(h * .14)))).mean()) < 110
 
 
+PREP_VERSION = 2  # збільшити, якщо змінилась обробка фото — тоді кеш перерахується
+
+
 def analyze(path, out_dir):
-    """Повертає (шлях до підготовленого фото, packshot?). Пакшот на однотонному фоні обрізається по товару."""
+    """Повертає (шлях до підготовленого фото, packshot?, ширина/висота).
+    Пакшот на однотонному фоні обрізається по товару, білий фон прибирається."""
+    out = os.path.join(out_dir, f"{os.path.basename(path)}.v{PREP_VERSION}.png")
+    meta = out + ".json"
+    if os.path.exists(out) and os.path.exists(meta):
+        m = json.load(open(meta))
+        return out, m["packshot"], m["aspect"]
     im = Image.open(path)
     im.load()
+    src_alpha = None
     if im.mode in ("RGBA", "LA", "P"):
         im = im.convert("RGBA")
+        if im.getextrema()[3][0] < 255:
+            src_alpha = im.getchannel("A")  # готовий вирізаний PNG — беремо його прозорість
         bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
         bg.alpha_composite(im)
         im = bg
     im = im.convert("RGB")
     if max(im.size) > 1600:
         im.thumbnail((1600, 1600))
+        if src_alpha is not None:
+            src_alpha = src_alpha.resize(im.size)
     a = np.asarray(im).astype(np.int16)
     edge = np.concatenate([a[:4].reshape(-1, 3), a[-4:].reshape(-1, 3), a[:, :4].reshape(-1, 3), a[:, -4:].reshape(-1, 3)])
     spread = float(edge.std(axis=0).mean())
@@ -196,14 +237,21 @@ def analyze(path, out_dir):
             box = (max(xs.min() - pad, 0), max(ys.min() - pad, 0),
                    min(xs.max() + pad, im.width), min(ys.max() + pad, im.height))
             im = im.crop(box)
+            if src_alpha is not None:
+                src_alpha = src_alpha.crop(box)
         # фон доводимо до чистого білого, щоб «множення» на кольоровій плашці не давало сірих країв
         arr = np.asarray(im).astype(np.float32)
         k = 255.0 / np.maximum(bgc.astype(np.float32), 1)
         arr = np.clip(arr * k, 0, 255)
         arr[arr.min(axis=2) >= 246] = 255
-        im = cutout(Image.fromarray(arr.astype(np.uint8)))
-    out = os.path.join(out_dir, os.path.basename(path) + ".png")
+        im = Image.fromarray(arr.astype(np.uint8))
+        if src_alpha is not None:
+            im = im.convert("RGBA")
+            im.putalpha(src_alpha)
+        else:
+            im = cutout(im)
     im.save(out, optimize=False, compress_level=3)
+    json.dump({"packshot": bool(packshot), "aspect": im.width / im.height}, open(meta, "w"))
     return out, packshot, im.width / im.height
 
 
