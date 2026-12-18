@@ -398,36 +398,65 @@ def main():
     log("готово")
 
 
+TPL_NAMES = {"split": "спліт", "photo_card": "фото + картка", "insta": "Insta", "winner": "червона",
+             "black_frame": "чорна рамка"}
+
+PREVIEW_CSS = """body{font:15px system-ui,sans-serif;margin:24px;color:#191919}a{color:#191919}
+nav a{display:inline-block;padding:8px 14px;margin:0 6px 6px 0;border:1px solid #ccc;border-radius:8px;text-decoration:none}
+nav a.on{background:#191919;color:#fff;border-color:#191919}
+.g{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px}figure{margin:0}
+img{width:100%;border-radius:8px;display:block}figcaption{font-size:12px;color:#555;margin-top:4px}
+.feed{background:#f4f4f6;border-radius:8px;padding:10px 14px;margin:12px 0;font-family:ui-monospace,monospace;word-break:break-all}
+.strip{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;margin:8px 0 28px}select{font:inherit;padding:6px}"""
+
+
 def write_preview(out, base, items, results, skipped):
+    """index.html — список фідів; A.html, B.html, C.html — усі картки одного фіду."""
     esc = html.escape
-    tabs, panes = [], []
-    for i, (v, res) in enumerate(results.items()):
+    stamp = time.strftime("%d.%m.%Y %H:%M") + " UTC"
+
+    def nav(cur):
+        links = [f'<a href="index.html" class="{"on" if cur is None else ""}">Усі фіди</a>']
+        links += [f'<a href="{v}.html" class="{"on" if cur == v else ""}">Фід {v}</a>' for v in results]
+        return "<nav>" + "".join(links) + "</nav>"
+
+    def page(title, body):
+        return (f'<!DOCTYPE html><html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+                f'<title>{esc(title)}</title><style>{PREVIEW_CSS}</style></head><body>{body}</body></html>')
+
+    blocks = []
+    for v, res in results.items():
         spec = CFG["variants"][v]
-        tabs.append(f'<button onclick="show(\'{v}\')" id="b{v}">{v}: {esc(spec["name"])}</button>')
-        cards = []
+        cards, kinds = [], {"mono": 0, "set": 0}
         for it in items:
             url, tpl, kind = res[it["id"]]
+            kinds[kind] += 1
             rel = url.split(base + "/", 1)[1]
             cards.append(f'<figure data-kind="{kind}"><a href="{rel}" target="_blank"><img loading="lazy" src="{rel}"></a>'
-                         f'<figcaption>{"набір" if kind == "set" else "моно"} · {tpl} · {esc(it["id"])}<br>{esc(it["title"])}</figcaption></figure>')
-        panes.append(f'<section id="p{v}" style="display:{"block" if i == 0 else "none"}">'
-                     f'<p>Фід для каталогу: <a href="feeds/{v}.csv">{base}/feeds/{v}.csv</a> · '
-                     f'додатковий: <a href="feeds/{v}-supp.csv">{v}-supp.csv</a></p><div class="g">{"".join(cards)}</div></section>')
+                         f'<figcaption>{"набір" if kind == "set" else "моно"} · {TPL_NAMES.get(tpl, tpl)} · {esc(it["id"])}'
+                         f'<br>{esc(it["title"])}</figcaption></figure>')
+        feed = f"{base}/feeds/{v}.csv"
+        body = (f'{nav(v)}<h1>Фід {v}: {esc(spec["name"])}</h1>'
+                f'<p>Оновлено {stamp} · карток: {len(items)} (моно {kinds["mono"]}, набори {kinds["set"]})</p>'
+                f'<div class="feed">Посилання на фід для каталогу Meta:<br><a href="feeds/{v}.csv">{feed}</a></div>'
+                f'<p><select onchange="document.querySelectorAll(\'figure\').forEach(f=>f.style.display=!this.value||f.dataset.kind==this.value?\'\':\'none\')">'
+                f'<option value="">усі товари</option><option value="mono">лише моно</option><option value="set">лише набори</option></select></p>'
+                f'<div class="g">{"".join(cards)}</div>')
+        open(os.path.join(out, f"{v}.html"), "w", encoding="utf-8").write(page(f"Фід {v} — картки ROBEAUTY", body))
+        seen, sample = set(), []
+        for want in ("mono", "set", "mono", "set", "mono", "set"):  # різні товари: 3 моно + 3 набори
+            for it in items:
+                if it["title"] not in seen and res[it["id"]][2] == want:
+                    seen.add(it["title"])
+                    sample.append(it)
+                    break
+        strip = "".join(f'<img loading="lazy" src="{res[it["id"]][0].split(base + "/", 1)[1]}">' for it in sample)
+        blocks.append(f'<h2><a href="{v}.html">Фід {v}: {esc(spec["name"])} →</a></h2>'
+                      f'<div class="feed"><a href="feeds/{v}.csv">{feed}</a></div><a href="{v}.html" class="strip">{strip}</a>')
     sk = "".join(f"<li>{esc(it.get('id', ''))} · {esc(it.get('title', ''))}: {esc(str(why))}</li>" for it, why in skipped)
-    doc = f"""<!DOCTYPE html><html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>Картки ROBEAUTY</title><style>
-body{{font:15px system-ui,sans-serif;margin:24px;color:#191919}} button{{font:inherit;padding:8px 14px;margin:0 6px 6px 0;border:1px solid #ccc;background:#fff;border-radius:8px;cursor:pointer}}
-button.on{{background:#191919;color:#fff}} .g{{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px}}
-figure{{margin:0}} img{{width:100%;border-radius:8px;display:block}} figcaption{{font-size:12px;color:#555;margin-top:4px}}
-label{{margin-left:12px}}</style></head><body>
-<h1>Картки ROBEAUTY для Meta</h1><p>Оновлено {time.strftime('%d.%m.%Y %H:%M')} UTC · товарів з картками: {len(items)}</p>
-<div>{''.join(tabs)} <label><select onchange="filt(this.value)"><option value="">усі</option><option value="mono">моно</option><option value="set">набори</option></select></label></div>
-{''.join(panes)}<details><summary>Без картки ({len(skipped)})</summary><ul>{sk}</ul></details>
-<script>function show(v){{document.querySelectorAll('section').forEach(s=>s.style.display=s.id=='p'+v?'block':'none');
-document.querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.id=='b'+v))}}
-function filt(k){{document.querySelectorAll('figure').forEach(f=>f.style.display=!k||f.dataset.kind==k?'':'none')}}
-show('{next(iter(results))}')</script></body></html>"""
-    open(os.path.join(out, "index.html"), "w", encoding="utf-8").write(doc)
+    body = (f'{nav(None)}<h1>Картки ROBEAUTY для Meta</h1><p>Оновлено {stamp} · товарів з картками: {len(items)}</p>'
+            f'{"".join(blocks)}<details><summary>Без картки ({len(skipped)})</summary><ul>{sk}</ul></details>')
+    open(os.path.join(out, "index.html"), "w", encoding="utf-8").write(page("Картки ROBEAUTY", body))
 
 
 if __name__ == "__main__":
