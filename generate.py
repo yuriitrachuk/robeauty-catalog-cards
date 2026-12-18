@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""Картки ROBEAUTY з рамками для рекламних каталогів Meta.
+
+Бере фід Tilda, для кожного товару і кожного варіанта (A, B, C) малює картку 1080×1080
+з HTML-шаблону (templates.py) у headless Chrome і складає в site/:
+  site/cards/<варіант>/<id>-<hash>.jpg
+  site/feeds/<варіант>.csv        повний фід з image_link = картка (для окремого каталогу)
+  site/feeds/<варіант>-supp.csv   лише id,image_link (додатковий фід)
+  site/index.html                 перегляд усіх карток
+Назва файлу картки залежить від її вмісту: змінилась ціна чи фото — нове посилання,
+і Meta перезавантажує лише змінені картки.
+"""
+import argparse, csv, hashlib, html, io, json, os, re, sys, time
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlparse
+
+import numpy as np
+import requests
+import yaml
+from PIL import Image, ImageDraw, ImageFilter
+
+import templates as T
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+CFG = yaml.safe_load(open(os.path.join(ROOT, "config.yaml"), encoding="utf-8"))
+UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+http = requests.Session()
+http.headers.update({"User-Agent": UA})
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+# ---------- фід ----------
+
+def load_feed(path=None):
+    if path:
+        data = open(path, "rb").read()
+    else:
+        url = os.environ.get("FEED_URL") or CFG["feed_url"]
+        for attempt in range(3):
+            try:
+                r = http.get(url, timeout=120)
+                r.raise_for_status()
+                data = r.content
+                break
+            except Exception as ex:
+                log(f"фід не завантажився (спроба {attempt + 1}): {ex}")
+                time.sleep(10)
+        else:
+            sys.exit("СТОП: не вдалося завантажити фід")
+    text = data.decode("utf-8-sig")
+    delim = csv.Sniffer().sniff(text[:4096], delimiters=",;\t").delimiter
+    rd = csv.DictReader(io.StringIO(text), delimiter=delim)
+    return list(rd.fieldnames or []), [dict(r) for r in rd], delim
+
+
+def parse_price(s):
+    m = re.search(r"\d[\d\s.,]*", s or "")
+    if not m:
+        return None
+    v = re.sub(r"\s", "", m.group(0))
+    if "," in v and "." not in v:
+        v = v.replace(",", ".")
+    try:
+        return float(v.replace(",", ""))
+    except ValueError:
+        return None
+
+
+def fmt_price(v):
+    return f"{int(round(v)):,}".replace(",", "\u00a0") + "\u00a0" + CFG["currency"]
+
+
+def rx(pattern, text):
+    return re.search(pattern, text or "", re.I | re.U)
+
+
+def is_set(it):
+    o = (CFG.get("kind_overrides") or {}).get(it["id"])
+    if o:
+        return o == "set"
+    hay = f"{it.get('title', '')} {it.get('product_type', '')}"
+    return any(rx(p, hay) for p in CFG["set_patterns"])
+
+
+def excluded(it):
+    if any(rx(p, it.get("title")) for p in CFG.get("exclude_title_patterns") or []):
+        return "назва у винятках"
+    host = urlparse(it.get("image_link", "")).netloc
+    if any(h in host for h in CFG.get("exclude_image_hosts") or []):
+        return "фото додане вручну в Meta"
+    if not it.get("image_link"):
+        return "немає фото"
+    return None
+
+
+def color_for(it):
+    name = (CFG.get("product_colors") or {}).get(it["id"])
+    if not name:
+        for r in CFG.get("color_rules") or []:
+            if rx(r["pattern"], it["title"]):
+                name = r["color"]
+                break
+    return CFG["palette"][name or CFG["default_color"]]
+
+
+def gift_for(it):
+    o = (CFG.get("offers") or {}).get(it["id"])
+    if o:
+        return (o.get("big", ""), o.get("small", ""), o.get("type", "big"))
+    for r in CFG.get("offer_rules") or []:
+        if rx(r["pattern"], it["title"]):
+            return (r["big"], r.get("small", ""), r.get("type", "big"))
+    return None
+
+
+def short_title(it):
+    t = (CFG.get("short_titles") or {}).get(it["id"]) or it["title"]
+    t = re.sub(r"\s+", " ", t).strip()
+    # прибираємо з назви те, що вже є на плашці подарунка
+    for r in CFG.get("offer_rules") or []:
+        if r.get("strip_from_title"):
+            t = re.sub(r.get("title_regex", r["pattern"]), " ", t, flags=re.I | re.U)
+    t = re.sub(r"\s+", " ", t).strip(" +")
+    n = CFG.get("max_title_chars") or 999
+    if len(t) > n:
+        t = t[:n].rsplit(" ", 1)[0].rstrip(",.:;—-") + "…"
+    return t
+
+
+# ---------- фото ----------
+
+def fetch(url, cache):
+    key = hashlib.sha1(url.encode()).hexdigest()[:16]
+    p = os.path.join(cache, key)
+    if not os.path.exists(p):
+        r = http.get(url, timeout=60)
+        r.raise_for_status()
+        open(p, "wb").write(r.content)
+    return p
+
+
+def cutout(im, thr=244):
+    """Прибирає білий фон пакшота: прозорим стає лише білий, з'єднаний з краєм фото
+    (білі частини самого флакона всередині контуру лишаються). Як вирізаний PNG у Figma."""
+    a = np.asarray(im)
+    near = Image.fromarray(np.where(a.min(axis=2) >= thr, 255, 0).astype(np.uint8)).copy()
+    w, h = near.size
+    seeds = [(x, y) for x in range(0, w, 8) for y in (0, h - 1)] + [(x, y) for y in range(0, h, 8) for x in (0, w - 1)]
+    for sx, sy in seeds:
+        if near.getpixel((sx, sy)) == 255:
+            ImageDraw.floodfill(near, (sx, sy), 128)
+    bg = np.asarray(near) == 128
+    alpha = Image.fromarray(np.where(bg, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(1.2))
+    out = im.convert("RGBA")
+    out.putalpha(alpha)
+    return out
+
+
+def analyze(path, out_dir):
+    """Повертає (шлях до підготовленого фото, packshot?). Пакшот на однотонному фоні обрізається по товару."""
+    im = Image.open(path)
+    im.load()
+    if im.mode in ("RGBA", "LA", "P"):
+        im = im.convert("RGBA")
+        bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
+        bg.alpha_composite(im)
+        im = bg
+    im = im.convert("RGB")
+    if max(im.size) > 1600:
+        im.thumbnail((1600, 1600))
+    a = np.asarray(im).astype(np.int16)
+    edge = np.concatenate([a[:4].reshape(-1, 3), a[-4:].reshape(-1, 3), a[:, :4].reshape(-1, 3), a[:, -4:].reshape(-1, 3)])
+    spread = float(edge.std(axis=0).mean())
+    bgc = np.median(edge, axis=0)
+    packshot = spread < CFG["lifestyle_threshold"] and bgc.min() > 225
+    if packshot:
+        diff = np.abs(a - bgc).max(axis=2) > 18
+        ys, xs = np.where(diff)
+        if len(xs):
+            pad = int(0.03 * max(im.size))
+            box = (max(xs.min() - pad, 0), max(ys.min() - pad, 0),
+                   min(xs.max() + pad, im.width), min(ys.max() + pad, im.height))
+            im = im.crop(box)
+        # фон доводимо до чистого білого, щоб «множення» на кольоровій плашці не давало сірих країв
+        arr = np.asarray(im).astype(np.float32)
+        k = 255.0 / np.maximum(bgc.astype(np.float32), 1)
+        arr = np.clip(arr * k, 0, 255)
+        arr[arr.min(axis=2) >= 246] = 255
+        im = cutout(Image.fromarray(arr.astype(np.uint8)))
+    out = os.path.join(out_dir, os.path.basename(path) + ".png")
+    im.save(out, optimize=False, compress_level=3)
+    return out, packshot, im.width / im.height
+
+
+# ---------- головне ----------
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--feed-file")
+    ap.add_argument("--limit", type=int, default=0, help="лише перші N товарів (для перевірки)")
+    ap.add_argument("--out", default=os.path.join(ROOT, "site"))
+    ap.add_argument("--chrome", default=os.environ.get("CHROME_PATH"))
+    args = ap.parse_args()
+
+    base = os.environ.get("PUBLIC_BASE_URL")
+    if not base and os.environ.get("GITHUB_REPOSITORY"):
+        owner, repo = os.environ["GITHUB_REPOSITORY"].split("/")
+        base = f"https://{owner.lower()}.github.io/{repo}"
+    base = (base or "http://localhost:8000").rstrip("/")
+
+    fields, rows, delim = load_feed(args.feed_file)
+    log(f"у фіді {len(rows)} товарів")
+    if len(rows) < CFG["min_items"] and not args.limit:
+        sys.exit(f"СТОП: у фіді лише {len(rows)} товарів, менше ніж {CFG['min_items']}")
+
+    items, skipped = [], []
+    for it in rows:
+        it = {k: (v or "").strip() for k, v in it.items()}
+        if (CFG.get("photo_overrides") or {}).get(it.get("id")):
+            it["image_link"] = CFG["photo_overrides"][it["id"]]
+        why = excluded(it)
+        if CFG.get("skip_out_of_stock") and it.get("availability", "in stock") != "in stock":
+            why = "немає в наявності"
+        (skipped.append((it, why)) if why else items.append(it))
+    if args.limit:
+        items = items[:args.limit]
+
+    cache = os.path.join(ROOT, ".cache")
+    prep = os.path.join(cache, "prep")
+    os.makedirs(prep, exist_ok=True)
+
+    def prepare(it):
+        try:
+            return it["id"], analyze(fetch(it["image_link"], cache), prep)
+        except Exception as ex:
+            return it["id"], ex
+
+    with ThreadPoolExecutor(8) as ex:
+        photos = dict(ex.map(prepare, items))
+    bad = [i for i in items if isinstance(photos[i["id"]], Exception)]
+    for i in bad:
+        skipped.append((i, f"фото не завантажилось: {photos[i['id']]}"))
+    items = [i for i in items if i not in bad]
+    log(f"карток буде {len(items)} × {len(CFG['variants'])} варіанти, пропущено {len(skipped)}")
+
+    font_css = open(os.path.join(ROOT, "fonts", "fonts.css"), encoding="utf-8").read()
+    font_css = font_css.replace("url(", "url(file://" + os.path.join(ROOT, "fonts") + "/")
+    A = {k: "file://" + os.path.join(ROOT, "assets", f) for k, f in {
+        "logo": "logo.svg", "logo_white": "logo-white.svg", "O_big": "O-big.svg", "O_small": "O-small.svg",
+        "R_big": "R-big.svg", "R_small": "R-small.svg", "corner_top": "corner-top.svg", "corner_left": "corner-left.svg"}.items()}
+
+    os.makedirs(os.path.join(args.out, "feeds"), exist_ok=True)
+    work = os.path.join(cache, "html")
+    os.makedirs(work, exist_ok=True)
+    results = {v: {} for v in CFG["variants"]}  # варіант → id → (url, template, kind)
+
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=args.chrome) if args.chrome else pw.chromium.launch()
+        pg = browser.new_page(viewport={"width": CFG["size"], "height": CFG["size"]}, device_scale_factor=1)
+        for it in items:
+            photo, packshot, aspect = photos[it["id"]]
+            price, sale = parse_price(it.get("price")), parse_price(it.get("sale_price"))
+            now = sale if sale and price and sale < price else price
+            disc = int(round((price - sale) / price * 100)) if sale and price and sale < price else 0
+            show_disc = CFG["discount_min_percent"] <= disc <= CFG["discount_max_percent"]
+            sat, light = color_for(it)
+            kind = "set" if is_set(it) else "mono"
+            d = dict(title=short_title(it), now=fmt_price(now) if now else "",
+                     old=fmt_price(price) if show_disc else "", disc=disc if show_disc else 0,
+                     gift=gift_for(it), sat=sat, light=light, photo="file://" + photo, packshot=packshot,
+                     focus=float((CFG.get("photo_focus") or {}).get(it["id"], CFG["default_focus"])),
+                     a=A, delivery=CFG.get("delivery_text", ""))
+            for v, spec in CFG["variants"].items():
+                tpl = spec[kind]
+                if kind == "mono" and not packshot and CFG.get("lifestyle_to_set_template"):
+                    tpl = spec["set"]
+                if kind == "mono" and packshot and aspect > CFG.get("wide_to_set_template", 99):
+                    tpl = spec["set"]  # широкий пакшот (банка, коробка поруч) у вузькій колонці виходить дрібним
+                doc = T.page(T.TEMPLATES[tpl](d), font_css)
+                h = hashlib.sha1((doc + open(photo, "rb").read().hex()[:2000]).encode()).hexdigest()[:10]
+                rel = f"cards/{v}/{it['id']}-{h}.jpg"
+                dst = os.path.join(args.out, rel)
+                if not os.path.exists(dst):
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    hp = os.path.join(work, "card.html")
+                    open(hp, "w", encoding="utf-8").write(doc)
+                    pg.goto("file://" + hp)
+                    pg.evaluate("document.fonts.ready")
+                    pg.wait_for_load_state("load")
+                    pg.screenshot(path=dst, type="jpeg", quality=CFG["jpeg_quality"])
+                results[v][it["id"]] = (f"{base}/{rel}", tpl, kind)
+        browser.close()
+
+    # прибираємо картки, яких більше немає
+    live = {u.split(base + "/", 1)[1] for r in results.values() for u, _, _ in r.values()}
+    for v in CFG["variants"]:
+        dd = os.path.join(args.out, "cards", v)
+        for f in os.listdir(dd) if os.path.isdir(dd) else []:
+            if f"cards/{v}/{f}" not in live:
+                os.remove(os.path.join(dd, f))
+
+    # фіди
+    out_fields = fields + ([] if "additional_image_link" in fields else ["additional_image_link"])
+    for v, res in results.items():
+        buf = io.StringIO()
+        w = csv.DictWriter(buf, fieldnames=out_fields, delimiter=",", lineterminator="\n")
+        w.writeheader()
+        for r in rows:
+            r = {k: (x or "") for k, x in r.items()}
+            if r.get("id") in res:
+                orig = r.get("image_link", "")
+                r["image_link"] = res[r["id"]][0]
+                extra = [x for x in (r.get("additional_image_link") or "").split(",") if x.strip()]
+                r["additional_image_link"] = ",".join([orig] + extra)
+            w.writerow({k: r.get(k, "") for k in out_fields})
+        open(os.path.join(args.out, "feeds", f"{v}.csv"), "w", encoding="utf-8").write(buf.getvalue())
+        with open(os.path.join(args.out, "feeds", f"{v}-supp.csv"), "w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f, lineterminator="\n")
+            w.writerow(["id", "image_link"])
+            for pid, (url, _, _) in res.items():
+                w.writerow([pid, url])
+
+    write_preview(args.out, base, items, results, skipped)
+    log("готово")
+
+
+def write_preview(out, base, items, results, skipped):
+    esc = html.escape
+    tabs, panes = [], []
+    for i, (v, res) in enumerate(results.items()):
+        spec = CFG["variants"][v]
+        tabs.append(f'<button onclick="show(\'{v}\')" id="b{v}">{v}: {esc(spec["name"])}</button>')
+        cards = []
+        for it in items:
+            url, tpl, kind = res[it["id"]]
+            rel = url.split(base + "/", 1)[1]
+            cards.append(f'<figure data-kind="{kind}"><a href="{rel}" target="_blank"><img loading="lazy" src="{rel}"></a>'
+                         f'<figcaption>{"набір" if kind == "set" else "моно"} · {tpl} · {esc(it["id"])}<br>{esc(it["title"])}</figcaption></figure>')
+        panes.append(f'<section id="p{v}" style="display:{"block" if i == 0 else "none"}">'
+                     f'<p>Фід для каталогу: <a href="feeds/{v}.csv">{base}/feeds/{v}.csv</a> · '
+                     f'додатковий: <a href="feeds/{v}-supp.csv">{v}-supp.csv</a></p><div class="g">{"".join(cards)}</div></section>')
+    sk = "".join(f"<li>{esc(it.get('id', ''))} · {esc(it.get('title', ''))}: {esc(str(why))}</li>" for it, why in skipped)
+    doc = f"""<!DOCTYPE html><html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Картки ROBEAUTY</title><style>
+body{{font:15px system-ui,sans-serif;margin:24px;color:#191919}} button{{font:inherit;padding:8px 14px;margin:0 6px 6px 0;border:1px solid #ccc;background:#fff;border-radius:8px;cursor:pointer}}
+button.on{{background:#191919;color:#fff}} .g{{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px}}
+figure{{margin:0}} img{{width:100%;border-radius:8px;display:block}} figcaption{{font-size:12px;color:#555;margin-top:4px}}
+label{{margin-left:12px}}</style></head><body>
+<h1>Картки ROBEAUTY для Meta</h1><p>Оновлено {time.strftime('%d.%m.%Y %H:%M')} UTC · товарів з картками: {len(items)}</p>
+<div>{''.join(tabs)} <label><select onchange="filt(this.value)"><option value="">усі</option><option value="mono">моно</option><option value="set">набори</option></select></label></div>
+{''.join(panes)}<details><summary>Без картки ({len(skipped)})</summary><ul>{sk}</ul></details>
+<script>function show(v){{document.querySelectorAll('section').forEach(s=>s.style.display=s.id=='p'+v?'block':'none');
+document.querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.id=='b'+v))}}
+function filt(k){{document.querySelectorAll('figure').forEach(f=>f.style.display=!k||f.dataset.kind==k?'':'none')}}
+show('{next(iter(results))}')</script></body></html>"""
+    open(os.path.join(out, "index.html"), "w", encoding="utf-8").write(doc)
+
+
+if __name__ == "__main__":
+    main()
