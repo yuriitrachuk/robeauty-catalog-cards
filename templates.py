@@ -17,7 +17,7 @@ body{font-family:'Google Sans',sans-serif;color:#191919;-webkit-font-smoothing:a
 .nw{white-space:nowrap}
 .fit{width:100%;height:100%;object-fit:contain;display:block}
 .cover{width:100%;height:100%;object-fit:cover;display:block}
-.mul{}
+.mul{mix-blend-mode:multiply}
 .b{font-weight:700}
 """
 
