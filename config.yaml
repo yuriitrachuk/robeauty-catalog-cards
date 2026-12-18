@@ -16,8 +16,8 @@ variants:
     mono: split
     set: photo_card
   B:
-    name: "Insta-стиль + червоний «переможець»"
-    mono: insta
+    name: "Червоний «переможець» для всіх"
+    mono: winner   # Insta-стиль (insta) вимкнено: без готових прозорих PNG вирізання фону псує товар
     set: winner
   C:
     name: "Чорна рамка для всіх (контроль)"
