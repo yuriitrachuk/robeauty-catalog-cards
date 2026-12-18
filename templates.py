@@ -97,7 +97,7 @@ def photo_card(d):
     bg = "" if not d["packshot"] else "background:#f1f2f5;padding:130px 80px 300px;"
     return f"""
 <div class="abs" style="inset:0;{bg}">{_img(d)}</div>
-<img class="abs" src="{a['logo']}" style="left:56px;top:60px;width:220px;height:34.8px">
+<img class="abs" src="{a['logo_white'] if d.get('dark_corner') else a['logo']}" style="left:56px;top:60px;width:220px;height:34.8px">
 {circle}
 <div class="abs" style="left:48px;bottom:48px;display:flex;flex-direction:column;align-items:stretch;min-width:520px;max-width:984px">
   {banner}
@@ -193,7 +193,7 @@ def black_frame(d):
 <div style="width:1080px;height:1080px;background:#0b0b0d;padding:24px 24px 0;display:flex;flex-direction:column">
   <div style="flex:1 0 0;min-height:0;position:relative;overflow:hidden;border-radius:32px;background:#f1f2f5">
     {inner}
-    <img class="abs" src="{a['logo']}" style="left:44px;top:44px;width:227.5px;height:36px">
+    <img class="abs" src="{a['logo_white'] if d.get('dark_corner') else a['logo']}" style="left:44px;top:44px;width:227.5px;height:36px">
     {tab}{gift}
   </div>
   <div style="flex:none;padding:28px 0 32px 8px;display:flex;gap:32px;align-items:center;color:#fff">

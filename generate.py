@@ -164,6 +164,13 @@ def cutout(im, thr=244):
     return out
 
 
+def top_left_dark(path):
+    """Чи темний лівий верхній кут фото (там лого) — тоді лого біле."""
+    im = Image.open(path).convert("L")
+    w, h = im.size
+    return float(np.asarray(im.crop((0, 0, int(w * .35), int(h * .14)))).mean()) < 110
+
+
 def analyze(path, out_dir):
     """Повертає (шлях до підготовленого фото, packshot?). Пакшот на однотонному фоні обрізається по товару."""
     im = Image.open(path)
@@ -287,7 +294,8 @@ def main():
                      old=fmt_price(price) if show_disc else "", disc=disc if show_disc else 0,
                      gift=gift_for(it), sat=sat, light=light, photo="file://" + photo, packshot=packshot,
                      focus=float((CFG.get("photo_focus") or {}).get(it["id"], CFG["default_focus"])),
-                     a=A, delivery=CFG.get("delivery_text", ""))
+                     a=A, delivery=CFG.get("delivery_text", ""),
+                     dark_corner=(not packshot) and top_left_dark(photo))
             for v, spec in CFG["variants"].items():
                 tpl = spec[kind]
                 if kind == "mono" and not packshot and CFG.get("lifestyle_to_set_template"):
