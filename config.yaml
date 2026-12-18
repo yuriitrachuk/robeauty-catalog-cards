@@ -5,6 +5,7 @@
 feed_url: "https://robeauty.me/feed-fb.csv"
 min_items: 50                # якщо у фіді менше товарів — нічого не публікуємо (захист від збою Tilda)
 skip_out_of_stock: false     # товари без наявності теж отримують картку, Meta сама їх не показує
+dedupe_variants: true        # варіанти одного товару (editionuid) з тим самим фото і ціною лишаємо одним рядком
 size: 1080                   # картка 1080×1080
 jpeg_quality: 90
 

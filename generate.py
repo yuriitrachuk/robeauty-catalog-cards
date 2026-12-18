@@ -285,6 +285,21 @@ def main():
         if CFG.get("skip_out_of_stock") and it.get("availability", "in stock") != "in stock":
             why = "немає в наявності"
         (skipped.append((it, why)) if why else items.append(it))
+
+    # варіанти Tilda (editionuid) з тим самим фото і ціною виглядають однаково: лишаємо один
+    dropped = set()
+    if CFG.get("dedupe_variants"):
+        seen, keep = {}, []
+        for it in items:
+            key = (it.get("item_group_id") or it["id"], it.get("image_link"), it.get("price"), it.get("sale_price"))
+            if key in seen:
+                dropped.add(it["id"])
+                skipped.append((it, f"дубль варіанта {seen[key]}"))
+            else:
+                seen[key] = it["id"]
+                keep.append(it)
+        log(f"дублі варіантів прибрано: {len(dropped)}")
+        items = keep
     if args.limit:
         items = items[:args.limit]
 
@@ -381,6 +396,8 @@ def main():
         w.writeheader()
         for r in rows:
             r = {k: (x or "") for k, x in r.items()}
+            if r.get("id") in dropped:
+                continue
             if r.get("id") in res:
                 orig = r.get("image_link", "")
                 r["image_link"] = res[r["id"]][0]
