@@ -10,7 +10,7 @@
 Назва файлу картки залежить від її вмісту: змінилась ціна чи фото — нове посилання,
 і Meta перезавантажує лише змінені картки.
 """
-import argparse, csv, hashlib, html, io, json, os, re, sys, time
+import argparse, csv, hashlib, html, io, json, os, re, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
 
@@ -138,7 +138,12 @@ def fetch(url, cache):
     if not os.path.exists(p):
         r = http.get(url, timeout=60)
         r.raise_for_status()
-        open(p, "wb").write(r.content)
+        n = r.headers.get("Content-Length")
+        if n and int(n) != len(r.content):
+            raise IOError("фото завантажилось не повністю")
+        tmp = f"{p}.{os.getpid()}.{threading.get_ident()}"
+        open(tmp, "wb").write(r.content)
+        os.replace(tmp, p)  # атомарно: два товари з одним фото не зіпсують файл
     return p
 
 
@@ -233,10 +238,19 @@ def main():
     os.makedirs(prep, exist_ok=True)
 
     def prepare(it):
-        try:
-            return it["id"], analyze(fetch(it["image_link"], cache), prep)
-        except Exception as ex:
-            return it["id"], ex
+        last = None
+        for attempt in range(3):
+            try:
+                return it["id"], analyze(fetch(it["image_link"], cache), prep)
+            except Exception as ex:
+                last = ex
+                key = hashlib.sha1(it["image_link"].encode()).hexdigest()[:16]
+                try:
+                    os.remove(os.path.join(cache, key))  # битий файл у кеші — качаємо заново
+                except OSError:
+                    pass
+                time.sleep(2)
+        return it["id"], last
 
     with ThreadPoolExecutor(8) as ex:
         photos = dict(ex.map(prepare, items))
