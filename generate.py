@@ -309,6 +309,11 @@ def main():
 
     # варіанти Tilda (editionuid) з тим самим фото і ціною виглядають однаково: лишаємо один
     dropped = set()
+    # товари, яких не має бути в рекламних фідах узагалі (не лише без рамки)
+    for it in rows:
+        if any(rx(p, (it.get("title") or "").strip()) for p in CFG.get("remove_from_feed_patterns") or []):
+            dropped.add((it.get("id") or "").strip())
+    items = [it for it in items if it["id"] not in dropped]
     # реклама тільки по потрібних зонах (обличчя, очі...), решту прибираємо з фідів повністю
     if (CFG.get("zone_filter") or {}).get("keep"):
         keep = []

@@ -118,3 +118,5 @@ zone_filter:
   keep_all_sets: false           # true = лишити і набори для тіла (BEAUTYBOX «Антицелюлітний» тощо)
   label_field: custom_label_0    # зона пишеться в цю колонку, щоб у Meta можна було робити набори товарів
 zone_overrides: {}               # id або item_group_id: "Обличчя" — якщо в описі зона вказана неправильно
+# Назви товарів, які прибираємо з рекламних фідів повністю
+remove_from_feed_patterns: ["^Тестер"]
