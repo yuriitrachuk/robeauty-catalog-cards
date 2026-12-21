@@ -85,6 +85,27 @@ def is_set(it):
     return any(rx(p, hay) for p in CFG["set_patterns"])
 
 
+def zone_of(it):
+    o = (CFG.get("zone_overrides") or {}).get(it.get("id")) or (CFG.get("zone_overrides") or {}).get(it.get("item_group_id"))
+    if o:
+        return o
+    m = re.search(r"Зона нанесення::\s*([^.;]+)", it.get("description") or "")
+    return m.group(1).strip() if m else ""
+
+
+def zone_allowed(it):
+    zf = CFG.get("zone_filter") or {}
+    keep = zf.get("keep") or []
+    if not keep:
+        return True
+    z = zone_of(it)
+    if z in keep:
+        return True
+    if is_set(it) and (zf.get("keep_all_sets") or (not z and zf.get("keep_sets_without_zone", True))):
+        return True
+    return False
+
+
 def excluded(it):
     if any(rx(p, it.get("title")) for p in CFG.get("exclude_title_patterns") or []):
         return "назва у винятках"
@@ -288,6 +309,21 @@ def main():
 
     # варіанти Tilda (editionuid) з тим самим фото і ціною виглядають однаково: лишаємо один
     dropped = set()
+    # реклама тільки по потрібних зонах (обличчя, очі...), решту прибираємо з фідів повністю
+    if (CFG.get("zone_filter") or {}).get("keep"):
+        keep = []
+        for it in items:
+            if zone_allowed(it):
+                keep.append(it)
+            else:
+                dropped.add(it["id"])
+                skipped.append((it, f"зона «{zone_of(it) or '?'}» не рекламуємо"))
+        log(f"прибрано за зоною: {len(dropped)}")
+        items = keep
+        for it in rows:  # винятки (сертифікати тощо) з інших зон теж не потрібні у фіді
+            it2 = {k: (v or "").strip() for k, v in it.items()}
+            if not zone_allowed(it2):
+                dropped.add(it2.get("id"))
     if CFG.get("dedupe_variants"):
         seen, keep = {}, []
         for it in items:
@@ -390,6 +426,9 @@ def main():
 
     # фіди
     out_fields = fields + ([] if "additional_image_link" in fields else ["additional_image_link"])
+    zlabel = (CFG.get("zone_filter") or {}).get("label_field")
+    if zlabel and zlabel not in out_fields:
+        out_fields.append(zlabel)
     for v, res in results.items():
         buf = io.StringIO()
         w = csv.DictWriter(buf, fieldnames=out_fields, delimiter=",", lineterminator="\n")
@@ -403,6 +442,8 @@ def main():
                 r["image_link"] = res[r["id"]][0]
                 extra = [x for x in (r.get("additional_image_link") or "").split(",") if x.strip()]
                 r["additional_image_link"] = ",".join([orig] + extra)
+            if zlabel:
+                r[zlabel] = zone_of(r) or ("Набір" if is_set(r) else "")
             w.writerow({k: r.get(k, "") for k in out_fields})
         open(os.path.join(args.out, "feeds", f"{v}.csv"), "w", encoding="utf-8").write(buf.getvalue())
         with open(os.path.join(args.out, "feeds", f"{v}-supp.csv"), "w", encoding="utf-8", newline="") as f:
